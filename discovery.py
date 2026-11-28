@@ -1,5 +1,7 @@
 
-from dataclasses import dataclass, asdict
+from dataclasses import dataclass, asdict, replace
+import logging
+import ipaddress
 import uuid
 from models import Peer, Event
 import json
@@ -11,9 +13,9 @@ from typing import Callable, Dict, List, Optional, Tuple
 
 
 DEFAULT_UDP_PORT = 9999
-BROADCAST_INTERVAL = 3.0  
-PEER_TIMEOUT = 10.0       
-CLEANUP_INTERVAL = 1.0    
+BROADCAST_INTERVAL = 3.0
+PEER_TIMEOUT = 10.0
+CLEANUP_INTERVAL = 1.0
 BUFFER_SIZE = 4096
 VALID_STATUSES = ("online", "away")
 
@@ -83,10 +85,11 @@ class UDPPeerDiscovery:
         self._peers: Dict[str, PeerInfo] = {}
         self._lock = threading.RLock()
         self._running = threading.Event()
+        self._stop_event = threading.Event()
 
-        self.on_peer_online = on_peer_online or (lambda p: self._notify("PEER_ONLINE", p))
-        self.on_peer_offline = on_peer_offline or (lambda p: self._notify("PEER_OFFLINE", p))
-        self.on_peer_status_change = on_peer_status_change or (lambda p, old: self._notify("PEER_UPDATED", p))
+        self.on_peer_online = on_peer_online or (lambda p: None)
+        self.on_peer_offline = on_peer_offline or (lambda p: None)
+        self.on_peer_status_change = on_peer_status_change or (lambda p, old: None)
 
         self._send_sock: Optional[socket.socket] = None
         self._recv_sock: Optional[socket.socket] = None
@@ -94,10 +97,24 @@ class UDPPeerDiscovery:
         self._listen_thread: Optional[threading.Thread] = None
         self._cleanup_thread: Optional[threading.Thread] = None
 
-    
+
     def _notify(self, kind, peer):
         if self.event_queue is not None:
             self.event_queue.put(Event(kind, peer.peer_id, {"peer": peer.to_dict()}))
+
+    def _dispatch(self, kind, peer, old_status=None):
+        snapshot = replace(peer)
+        self._notify(kind, snapshot)
+        callback = {"PEER_ONLINE": self.on_peer_online,
+                    "PEER_OFFLINE": self.on_peer_offline,
+                    "PEER_UPDATED": self.on_peer_status_change}[kind]
+        try:
+            if kind == "PEER_UPDATED":
+                callback(snapshot, old_status)
+            else:
+                callback(snapshot)
+        except Exception:
+            logging.exception("Discovery callback failed: %s", kind)
 
     @staticmethod
     def _default_on_online(peer: PeerInfo) -> None:
@@ -116,7 +133,7 @@ class UDPPeerDiscovery:
             flush=True,
         )
 
-   
+
     def _setup_sockets(self) -> None:
         self._send_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         self._send_sock.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
@@ -134,7 +151,7 @@ class UDPPeerDiscovery:
         self._recv_sock.bind(("", self.udp_port))
         self._recv_sock.settimeout(1.0)
 
-   
+
     def _build_presence_packet(self, msg_type: str = "HELLO") -> bytes:
         """
         Tạo JSON PRESENCE/BYE với peer_id chung với TCP.
@@ -145,63 +162,30 @@ class UDPPeerDiscovery:
 
     @staticmethod
     def _parse_packet(raw_bytes: bytes) -> Optional[dict]:
-        """
-        Giải mã gói tin UDP nhận được.
-        Hỗ trợ cả định dạng chuẩn Mục 5.2 (HELLO|name|tcp_port|status) và JSON.
-        """
+        """Validate the Sprint 1 JSON presence schema; ignore malformed datagrams."""
+        if not raw_bytes or len(raw_bytes) > BUFFER_SIZE:
+            return None
         try:
-            text = raw_bytes.decode("utf-8").strip()
-        except UnicodeDecodeError:
-            return None
-
-        if not text:
-            return None
-
-        if "|" in text and not text.startswith("{"):
-            parts = text.split("|")
-            cmd = parts[0].strip().upper()
-            if cmd in ("HELLO", "PRESENCE") and len(parts) >= 4:
-                try:
-                    return {
-                        "type": "HELLO",
-                        "name": parts[1].strip(),
-                        "tcp_port": int(parts[2].strip()),
-                        "status": parts[3].strip().lower(),
-                    }
-                except ValueError:
+            data = json.loads(raw_bytes.decode("utf-8"))
+            if not isinstance(data, dict):
+                return None
+            if type(data.get("v")) is not int or data["v"] != 1:
+                return None
+            if data.get("type") not in ("PRESENCE", "BYE"):
+                return None
+            for key, limit in (("peer_id", 128), ("name", 128)):
+                value = data.get(key)
+                if not isinstance(value, str) or not value.strip() or len(value) > limit:
                     return None
-            elif cmd in ("BYE", "OFFLINE") and len(parts) >= 3:
-                try:
-                    return {
-                        "type": "BYE",
-                        "name": parts[1].strip(),
-                        "tcp_port": int(parts[2].strip()),
-                        "status": "offline",
-                    }
-                except ValueError:
-                    return None
-            return None
-
-        try:
-            data = json.loads(text)
-            if (isinstance(data, dict) and data.get("v") == 1
-                    and isinstance(data.get("peer_id"), str) and data["peer_id"]
-                    and isinstance(data.get("name"), str)
-                    and type(data.get("tcp_port")) is int
-                    and data.get("type") in {"PRESENCE", "BYE"}):
-                raw_type = str(data.get("type", "HELLO")).upper()
-                return {
-                    "type": "BYE" if raw_type in ("BYE", "OFFLINE") else "HELLO",
-                    "name": str(data["name"]).strip(),
-                    "peer_id": data["peer_id"],
-                    "tcp_port": int(data["tcp_port"]),
-                    "status": str(data.get("status", "online")).strip().lower(),
-                    "ip": data.get("ip"),
-                }
+            if type(data.get("tcp_port")) is not int or not 1 <= data["tcp_port"] <= 65535:
+                return None
+            if data.get("status", "online") not in VALID_STATUSES:
+                return None
+            return {"type": data["type"], "peer_id": data["peer_id"],
+                    "name": data["name"].strip(), "tcp_port": data["tcp_port"],
+                    "status": data.get("status", "online")}
         except (ValueError, TypeError, RecursionError):
-            pass
-
-        return None
+            return None
 
     def send_presence_once(self, msg_type: str = "HELLO") -> None:
         """
@@ -209,7 +193,8 @@ class UDPPeerDiscovery:
         Gửi tới cả <broadcast> (cho các máy khác trong LAN) và 127.255.255.255 (cho trường hợp
         chạy nhiều cửa sổ trên cùng 1 PC theo Mục 9b của đề bài).
         """
-        if not self._send_sock:
+        sock = self._send_sock
+        if sock is None:
             return
         packet = self._build_presence_packet(msg_type=msg_type)
         sent_addresses = set()
@@ -217,33 +202,22 @@ class UDPPeerDiscovery:
             if target_addr in sent_addresses:
                 continue
             try:
-                self._send_sock.sendto(packet, (target_addr, self.udp_port))
+                sock.sendto(packet, (target_addr, self.udp_port))
                 sent_addresses.add(target_addr)
             except OSError:
                 pass
 
-   
+
     def _broadcast_loop(self) -> None:
         """Thread 1 (UDP broadcaster): Gửi gói presence mỗi 3 giây."""
         while self._running.is_set():
             self.send_presence_once(msg_type="HELLO")
-            for _ in range(int(BROADCAST_INTERVAL * 10)):
-                if not self._running.is_set():
-                    break
-                time.sleep(0.1)
+            if self._stop_event.wait(BROADCAST_INTERVAL):
+                break
 
     def _is_self_packet(self, parsed: dict, sender_ip: str) -> bool:
-        """
-        Kiểm tra gói tin có phải do chính tiến trình này gửi ra hay không.
-        Nếu cùng máy (sender_ip là IP của máy mình hoặc 127.0.0.1) VÀ trùng tcp_port -> Bỏ qua.
-        Nhờ so sánh cả tcp_port nên bạn mở 2-3 cửa sổ khác port (5001, 5002, 5003) trên 1 máy vẫn thấy nhau!
-        """
-        if parsed.get("peer_id"):
-            return parsed["peer_id"] == self.peer_id
-        local_ips = {self.local_ip, "127.0.0.1", "0.0.0.0"}
-        if sender_ip in local_ips and parsed.get("tcp_port") == self.tcp_port:
-            return True
-        return False
+        """Identity is shared with TCP and is independent of the source IP."""
+        return parsed.get("peer_id") == self.peer_id
 
     def _listen_loop(self) -> None:
         """Thread 2 (UDP listener): Nhận gói tin UDP và cập nhật danh sách online."""
@@ -257,73 +231,81 @@ class UDPPeerDiscovery:
             except OSError:
                 break
 
-            parsed = self._parse_packet(raw_bytes)
-            if not parsed or not parsed.get("peer_id"):
-                continue
+            self.handle_datagram(raw_bytes, sender_ip)
 
-   
-            if self._is_self_packet(parsed, sender_ip):
-                continue
+    def handle_datagram(self, raw_bytes: bytes, sender_ip: str) -> None:
+        """Apply one datagram; IP comes from recvfrom, not the JSON payload."""
+        parsed = self._parse_packet(raw_bytes)
+        if not parsed or not parsed.get("peer_id"):
+            return
 
-            msg_type = parsed["type"]
-            name = parsed["name"]
-            tcp_port = parsed["tcp_port"]
-            status = parsed["status"]
 
-            if not (1 <= tcp_port <= 65535):
-                continue
+        if self._is_self_packet(parsed, sender_ip):
+            return
 
-         
-            peer_ip = sender_ip
-            peer_key = parsed["peer_id"]
-            now = time.time()
+        msg_type = parsed["type"]
+        name = parsed["name"]
+        tcp_port = parsed["tcp_port"]
+        status = parsed["status"]
 
-            if msg_type == "BYE":
-                removed_peer: Optional[PeerInfo] = None
-                with self._lock:
-                    if peer_key in self._peers:
-                        removed_peer = self._peers.pop(peer_key)
-                if removed_peer:
-                    self.on_peer_offline(removed_peer)
-                continue
+        if not (1 <= tcp_port <= 65535):
+            return
 
-            new_peer_event: Optional[PeerInfo] = None
-            status_changed_event: Optional[Tuple[PeerInfo, str]] = None
 
+        peer_ip = sender_ip
+        peer_key = parsed["peer_id"]
+        now = time.time()
+
+        if msg_type == "BYE":
+            removed_peer: Optional[PeerInfo] = None
             with self._lock:
-                existing = self._peers.get(peer_key)
-                if existing is None:
-                    peer_obj = PeerInfo(
-                        name=name,
-                        ip=peer_ip,
-                        tcp_port=tcp_port,
-                        status=status,
-                        last_seen=now,
-                        peer_id=peer_key,
-                    )
-                    self._peers[peer_key] = peer_obj
-                    new_peer_event = peer_obj
-                else:
-                    old_status = existing.status
-                    changed = (existing.name, existing.ip, existing.tcp_port, old_status) != (name, peer_ip, tcp_port, status)
-                    existing.name = name
-                    existing.ip = peer_ip
-                    existing.tcp_port = tcp_port
-                    existing.status = status
-                    existing.last_seen = now
-                    if changed:
-                        status_changed_event = (existing, old_status)
+                if peer_key in self._peers:
+                    removed_peer = self._peers.pop(peer_key)
+            if removed_peer:
+                self._dispatch("PEER_OFFLINE", removed_peer)
+            return
 
-            if new_peer_event:
-                self.on_peer_online(new_peer_event)
-            elif status_changed_event:
-                self.on_peer_status_change(*status_changed_event)
+        new_peer_event: Optional[PeerInfo] = None
+        status_changed_event: Optional[Tuple[PeerInfo, str]] = None
+
+        with self._lock:
+            existing = self._peers.get(peer_key)
+            if existing is None:
+                peer_obj = PeerInfo(
+                    name=name,
+                    ip=peer_ip,
+                    tcp_port=tcp_port,
+                    status=status,
+                    last_seen=now,
+                    peer_id=peer_key,
+                )
+                self._peers[peer_key] = peer_obj
+                new_peer_event = peer_obj
+            else:
+                # Prefer the LAN source over duplicate loopback broadcasts.
+                if ipaddress.ip_address(peer_ip).is_loopback and not ipaddress.ip_address(existing.ip).is_loopback:
+                    peer_ip = existing.ip
+                old_status = existing.status
+                changed = (existing.name, existing.ip, existing.tcp_port, old_status) != (name, peer_ip, tcp_port, status)
+                existing.name = name
+                existing.ip = peer_ip
+                existing.tcp_port = tcp_port
+                existing.status = status
+                existing.last_seen = now
+                if changed:
+                    status_changed_event = (existing, old_status)
+
+        if new_peer_event:
+            self._dispatch("PEER_ONLINE", new_peer_event)
+        elif status_changed_event:
+            self._dispatch("PEER_UPDATED", *status_changed_event)
 
     def _cleanup_loop(self) -> None:
         """Thread 3 (Timeout checker): Xóa peer không gửi gói tin sau 10 giây."""
         while self._running.is_set():
             self.check_timeouts()
-            time.sleep(CLEANUP_INTERVAL)
+            if self._stop_event.wait(CLEANUP_INTERVAL):
+                break
 
     def check_timeouts(self):
         with self._lock:
@@ -331,7 +313,7 @@ class UDPPeerDiscovery:
                        if time.time() - peer.last_seen > PEER_TIMEOUT]
             peers = [self._peers.pop(key) for key in expired]
         for peer in peers:
-            self.on_peer_offline(peer)
+            self._dispatch("PEER_OFFLINE", peer)
 
     def get_peer(self, peer_id):
         with self._lock:
@@ -347,7 +329,7 @@ class UDPPeerDiscovery:
     def broadcast_presence(self):
         self.send_presence_once()
 
-   
+
     def start(self) -> None:
         """Khởi động dịch vụ UDP Peer Discovery."""
         if self._running.is_set():
@@ -359,6 +341,7 @@ class UDPPeerDiscovery:
                 if sock:
                     sock.close()
             raise
+        self._stop_event.clear()
         self._running.set()
 
         self._listen_thread = threading.Thread(
@@ -380,6 +363,7 @@ class UDPPeerDiscovery:
         if not self._running.is_set():
             return
         self._running.clear()
+        self._stop_event.set()
         self.send_presence_once(msg_type="BYE")
 
         for sock in (self._send_sock, self._recv_sock):
@@ -388,17 +372,24 @@ class UDPPeerDiscovery:
                     sock.close()
                 except OSError:
                     pass
-        self._send_sock = None
-        self._recv_sock = None
         for thread in (self._broadcast_thread, self._listen_thread, self._cleanup_thread):
             if thread and thread is not threading.current_thread():
                 thread.join(timeout=2)
+        self._send_sock = None
+        self._recv_sock = None
+        with self._lock:
+            peers = list(self._peers.values())
+            self._peers.clear()
+        for peer in peers:
+            self._dispatch("PEER_OFFLINE", peer)
 
     def set_status(self, new_status: str) -> bool:
         """
         Đổi trạng thái ('online' hoặc 'away' theo Mục 3.2 & 4.1) và phát UDP broadcast ngay.
         Trả về True nếu hợp lệ, False nếu trạng thái không nằm trong ('online', 'away').
         """
+        if not isinstance(new_status, str):
+            return False
         cleaned = new_status.strip().lower()
         if cleaned not in VALID_STATUSES:
             return False
@@ -458,7 +449,7 @@ class UDPPeerDiscovery:
 if __name__ == "__main__":
     import argparse
 
-    parser = argparse.ArgumentParser(description="LAN Chat - UDP Peer Discovery Module (Nguyen)")
+    parser = argparse.ArgumentParser(description="LAN Chat - UDP Peer Discovery Module (Role B)")
     parser.add_argument("--name", type=str, required=True, help="Tên hiển thị của bạn (VD: Nguyen)")
     parser.add_argument(
         "--port", "--tcp-port",
@@ -479,6 +470,9 @@ if __name__ == "__main__":
         name=args.name,
         tcp_port=args.tcp_port,
         udp_port=args.udp_port,
+        on_peer_online=UDPPeerDiscovery._default_on_online,
+        on_peer_offline=UDPPeerDiscovery._default_on_offline,
+        on_peer_status_change=UDPPeerDiscovery._default_on_status_change,
     )
     discovery.start()
 
