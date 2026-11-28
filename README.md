@@ -30,21 +30,23 @@ P2P Chat is a Python-based LAN communication application that enables devices to
 ## Architecture
 
 ```mermaid
-flowchart LR
-    subgraph A[Peer A]
-        UIA[Web or Desktop UI] <--> CA[Python Controller]
-        CA <--> DA[UDP Discovery]
-        CA <--> TA[TCP Transport]
-        CA <--> FA[File Transfer]
+graph LR
+    subgraph PeerA [Peer A]
+        UIA["Web or Desktop UI"] --- CA["Python Controller"]
+        CA --- DA["UDP Discovery"]
+        CA --- TA["TCP Transport"]
+        CA --- FA["File Transfer"]
     end
-    subgraph B[Peer B]
-        UIB[Web or Desktop UI] <--> CB[Python Controller]
-        CB <--> DB[UDP Discovery]
-        CB <--> TB[TCP Transport]
-        CB <--> FB[File Transfer]
+
+    subgraph PeerB [Peer B]
+        UIB["Web or Desktop UI"] --- CB["Python Controller"]
+        CB --- DB["UDP Discovery"]
+        CB --- TB["TCP Transport"]
+        CB --- FB["File Transfer"]
     end
-    DA <-->|Presence broadcast| DB
-    TA <-->|Messages and file packets| TB
+
+    DA ---|Presence broadcast| DB
+    TA ---|Messages and file packets| TB
 ```
 
 Each application instance acts as an independent peer. UDP handles presence discovery, while TCP carries framed messages and file-transfer packets. The web interface communicates with its local Python backend through HTTP polling; communication between peers remains direct TCP/UDP.
