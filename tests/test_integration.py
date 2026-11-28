@@ -74,11 +74,25 @@ class IntegrationTests(unittest.TestCase):
         self.b.discovery.name = "Bob updated"
         self.b.discovery.broadcast_presence()
         await_condition(lambda: discovery.get_peer("b").name == "Bob updated")
-        self.assertGreater(discovery.get_peer("b").last_seen, before)
+        # Windows clock resolution can give two quick heartbeats the same timestamp.
+        self.assertGreaterEqual(discovery.get_peer("b").last_seen, before)
         with discovery._lock:
             discovery._peers["b"].last_seen = time.time() - PEER_TIMEOUT - 1
         discovery.check_timeouts()
         self.assertIsNone(discovery.get_peer("b"))
+
+    def test_rediscovery_and_tcp_reconnect_after_udp_restart(self):
+        self.assertTrue(self.a.transport.send_message('b', 'before reconnect'))
+        next_event(self.b, 'CHAT_RECEIVED')
+        self.b.chat.disconnect('a')
+        await_condition(lambda: 'b' not in self.a.chat.get_connections())
+        self.b.discovery.stop_discovery()
+        await_condition(lambda: self.a.discovery.get_peer('b') is None)
+        self.b.discovery.start_discovery()
+        self.b.discovery.broadcast_presence()
+        await_condition(lambda: self.a.discovery.get_peer('b') is not None)
+        self.assertTrue(self.a.transport.send_message('b', 'after reconnect'))
+        self.assertEqual(next_event(self.b, 'CHAT_RECEIVED').data['text'], 'after reconnect')
 
 
 if __name__ == "__main__":
